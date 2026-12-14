@@ -70,14 +70,10 @@ const server = createServer(async (req, res) => {
   let pathname = decodeURIComponent(url.pathname)
 
   try {
-    // 测试宿主页面
-    // /vue-app/* 也映射到宿主页面，用于模拟真实宿主 URL 位于 baseroute 下的场景
-    // （vue-router 以 baseroute 为 base，宿主 URL 必须在其下才能正确解析子应用路由）
-    if (
-      pathname === '/test-host' ||
-      pathname === '/test-host/' ||
-      pathname.startsWith('/vue-app')
-    ) {
+    // 测试宿主页面（注意：/vue-app/* 是子应用在 router-mode:native 下的宿主浏览器路径前缀，
+    // 但子应用 HTML 入口由 url='/' 指定，因此 /vue-app/* 不应再返回宿主页，否则 micro-app
+    // 抓取子应用 HTML 时会拿到宿主页并在沙箱内递归挂载。）
+    if (pathname === '/test-host' || pathname === '/test-host/') {
       return await sendFile(res, hostPage)
     }
     // micro-app UMD 库
