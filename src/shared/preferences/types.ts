@@ -2,6 +2,7 @@ import type {
   AuthPageLayoutType,
   BreadcrumbStyleType,
   BuiltinThemeType,
+  ComponentSizeType,
   ContentCompactType,
   DeepPartial,
   LayoutHeaderMenuAlignType,
@@ -28,6 +29,12 @@ interface AppPreferences {
   colorWeakMode: boolean
   /** 是否开启紧凑模式 */
   compact: boolean
+  /**
+   * 组件尺寸（对齐 ant-design-vue ConfigProvider componentSize）
+   * 可选：未设置时各组件使用自身默认尺寸；
+   * micro-app 子应用会跟随宿主 COMP_SIZE 事件同步该值
+   */
+  componentSize?: ComponentSizeType
   /** 是否开启内容紧凑模式 */
   contentCompact: ContentCompactType
   // /** 应用默认头像 */

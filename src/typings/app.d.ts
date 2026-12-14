@@ -39,6 +39,12 @@ type BuiltinThemeType =
 
 type ContentCompactType = 'compact' | 'wide'
 
+/**
+ * 组件尺寸（对齐 ant-design-vue ConfigProvider componentSize）
+ * 与 React 宿主的 ComponentSize 取值一致：large / middle / small
+ */
+type ComponentSizeType = 'large' | 'middle' | 'small'
+
 type LayoutHeaderModeType = 'auto' | 'auto-scroll' | 'fixed' | 'static'
 type LayoutHeaderMenuAlignType = 'center' | 'end' | 'start'
 
@@ -89,6 +95,7 @@ export type {
   AuthPageLayoutType,
   BreadcrumbStyleType,
   BuiltinThemeType,
+  ComponentSizeType,
   ContentCompactType,
   LayoutHeaderMenuAlignType,
   LayoutHeaderModeType,

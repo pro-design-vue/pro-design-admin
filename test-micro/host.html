@@ -1,142 +1,526 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="zh-CN">
-<head>
-  <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Micro App Host Test</title>
-  <style>
-    body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, sans-serif; background: #f0f2f5; }
-    .header { background: #1677ff; color: #fff; padding: 14px 24px; }
-    .header h1 { margin: 0; font-size: 17px; font-weight: 600; }
-    .header p { margin: 6px 0 0; opacity: .85; font-size: 13px; }
-    .container { padding: 20px 24px; }
-    .status { background: #fff; padding: 12px 16px; border-radius: 6px; margin-bottom: 14px;
-              font-family: 'SF Mono', Monaco, monospace; font-size: 12.5px; line-height: 1.7; white-space: pre-wrap; }
-    .status.loading { border-left: 4px solid #faad14; }
-    .status.success { border-left: 4px solid #52c41a; }
-    .status.error   { border-left: 4px solid #ff4d4f; }
-    micro-app { display: block; background: #fff; border-radius: 6px; min-height: 640px;
-                box-shadow: 0 1px 4px rgba(0,0,0,.08); overflow: hidden; }
-  </style>
-</head>
-<body>
-  <div class="header">
-    <h1>Micro App Host Test <span id="mode-label"></span></h1>
-    <p>模拟 React 宿主 faw-workbench-cli：microApp.start() 无 iframe、无 disable-sandbox</p>
-  </div>
-
-  <div class="container">
-    <div id="status" class="status loading">⏳ 正在加载 Vue 子应用...</div>
-    <micro-app id="child" name="vue-app" url="/" baseroute="/vue-app" ignore="" clear-data></micro-app>
-  </div>
-
-  <script src="/micro-app.js"></script>
-  <script>
-    const statusEl = document.getElementById('status')
-    const logs = []
-
-    // mode=bare  → 不下发 data（验证 micro-app 用 null 调用 mount 时的健壮性）
-    // mode=react → 下发 React 宿主真实 data 形状（验证 micro.ts 协议适配）
-    const urlParams = new URLSearchParams(location.search)
-    const mode = urlParams.get('mode') || 'bare'
-    document.getElementById('mode-label').textContent = '— mode: ' + mode
-
-    function log(msg) {
-      logs.push('[' + new Date().toLocaleTimeString() + '] ' + msg)
-      console.log('[Host]', msg)
-      render('loading')
-    }
-    function render(type, head) {
-      statusEl.className = 'status ' + type
-      statusEl.textContent = (head || '⏳ 正在加载 Vue 子应用...') + '\n\n--- 事件日志 ---\n' + logs.join('\n')
-    }
-
-    // 开启子应用的 props 诊断转储（子应用会写入 #__micro_debug_props__）
-    window.__MICRO_DEBUG__ = true
-
-    const el = document.getElementById('child')
-
-    // UMD 构建的 API 挂在 default 上
-    const ma = window.microApp.default || window.microApp
-
-    // 1) 必须先 start：micro-app 是在 start() 内部才 customElements.define('micro-app')。
-    //    在此之前元素尚未升级，对它赋 data 只会变成普通 expando 属性，
-    //    原型上的 set data(value) → microApp.setData() 根本不会触发（data 永远进不了 data center）。
-    //    React 宿主天然满足这个顺序：startMicroApp() 在 useLayoutEffect 里先跑，之后才渲染 <micro-app data={...}>。
-    ma.start({
-      'disable-memory-router': true, // 关闭虚拟路由系统
-      'disable-patch-request': true, // 关闭对子应用请求的拦截
-      'router-mode': 'native',       // 开启路由隔离
-    })
-    log('microApp.start() 已调用（disable-memory-router + router-mode:native）')
-
-    // 2) 元素已升级，data property 的 setter 生效（等价 React 宿主的 jsxCustomEvent 行为）
-    //    子应用脚本是异步 fetch 的，此处赋值必然早于 mount 被调用。
-    if (mode === 'react') {
-      const fakeMicroEvent = {
-        _h: {},
-        $on(n, f) { (this._h[n] = this._h[n] || []).push(f) },
-        $emit(n, p) { (this._h[n] || []).forEach(f => f(p)) },
-        $off(n, f) { this._h[n] = (this._h[n] || []).filter(x => x !== f) },
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Micro-App Host Harness — pro-design-admin</title>
+    <style>
+      * {
+        box-sizing: border-box;
       }
-      const pathRoute = urlParams.get('path') || location.pathname
-      const payload = {
-        microEvent: fakeMicroEvent,
-        isMainEnv: false,
-        isWidget: true,
-        pathRoute,
-        extraProps: { systemId: 'test-sys', appCode: 'test-app' },
-        siteInfo: { title: '测试站点', leader: 'tester' },
-      }
-      el.data = payload
-      // 双保险：显式调用 setData
-      if (typeof ma.setData === 'function') ma.setData('vue-app', payload)
-      log('mode=react：已下发 data，pathRoute=' + pathRoute)
-    } else {
-      log('mode=bare：未下发 data（micro-app 会以 null/{} 调用 mount）')
-    }
 
-    el.addEventListener('mounted', () => {
-      log('✅ mounted 事件触发')
-      // 检查子应用是否真的渲染出内容
-      setTimeout(() => {
-        const inner = el.querySelector('micro-app-body') || el
-        const len = (inner.innerHTML || '').length
-        const txt = (inner.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 120)
-        const dbg = document.getElementById('__micro_debug_props__')
-        let dbgPretty = '(子应用未输出诊断信息)'
-        if (dbg) {
-          try {
-            dbgPretty = JSON.stringify(JSON.parse(dbg.getAttribute('data-json') || '{}'), null, 2)
-          } catch { dbgPretty = dbg.textContent || '(解析失败)' }
+      body {
+        margin: 0;
+        font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+        color: #1f1f1f;
+        background: #f0f2f5;
+      }
+
+      .host-header {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 16px;
+        align-items: center;
+        justify-content: space-between;
+        padding: 12px 20px;
+        color: #fff;
+        background: #001529;
+      }
+
+      .host-header h1 {
+        margin: 0;
+        font-size: 16px;
+        font-weight: 600;
+      }
+
+      .host-header .meta {
+        font-size: 12px;
+        opacity: 0.7;
+      }
+
+      .controls {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 8px;
+        align-items: center;
+        padding: 10px 20px;
+        background: #fff;
+        border-bottom: 1px solid #e8e8e8;
+      }
+
+      .controls .group-label {
+        margin-right: 4px;
+        font-size: 12px;
+        color: #888;
+      }
+
+      .controls button {
+        padding: 5px 12px;
+        font-size: 12px;
+        cursor: pointer;
+        background: #fff;
+        border: 1px solid #d9d9d9;
+        border-radius: 6px;
+        transition: all 0.2s;
+      }
+
+      .controls button:hover {
+        color: #1677ff;
+        border-color: #1677ff;
+      }
+
+      .controls button.active {
+        color: #fff;
+        background: #1677ff;
+        border-color: #1677ff;
+      }
+
+      .controls .sep {
+        width: 1px;
+        height: 24px;
+        margin: 0 4px;
+        background: #e8e8e8;
+      }
+
+      .host-body {
+        display: flex;
+        height: calc(100vh - 110px);
+      }
+
+      .host-sidebar {
+        flex-shrink: 0;
+        width: 200px;
+        padding: 12px 0;
+        background: #fff;
+        border-right: 1px solid #e8e8e8;
+      }
+
+      .host-sidebar .menu-item {
+        padding: 10px 20px;
+        font-size: 13px;
+        color: #595959;
+        cursor: pointer;
+        transition: all 0.2s;
+      }
+
+      .host-sidebar .menu-item:hover {
+        color: #1677ff;
+        background: #e6f4ff;
+      }
+
+      .host-sidebar .menu-item.active {
+        font-weight: 500;
+        color: #1677ff;
+        background: #e6f4ff;
+        border-right: 3px solid #1677ff;
+      }
+
+      .host-content {
+        position: relative;
+        flex: 1;
+        overflow: auto;
+      }
+
+      micro-app {
+        display: block;
+        width: 100%;
+        height: 100%;
+      }
+
+      #status-bar {
+        position: fixed;
+        right: 0;
+        bottom: 0;
+        left: 0;
+        z-index: 9999;
+        display: flex;
+        gap: 16px;
+        align-items: center;
+        padding: 6px 20px;
+        font-size: 12px;
+        color: #874d00;
+        background: #fffbe6;
+        border-top: 1px solid #ffe58f;
+      }
+
+      #status-bar .dot {
+        flex-shrink: 0;
+        width: 8px;
+        height: 8px;
+        background: #faad14;
+        border-radius: 50%;
+      }
+
+      #status-bar .dot.ok {
+        background: #52c41a;
+      }
+
+      #status-bar .dot.err {
+        background: #ff4d4f;
+      }
+
+      #log {
+        position: fixed;
+        right: 12px;
+        bottom: 34px;
+        z-index: 9999;
+        width: 460px;
+        max-height: 220px;
+        padding: 8px;
+        overflow: auto;
+        font-family: monospace;
+        font-size: 11px;
+        color: #0f0;
+        word-break: break-all;
+        white-space: pre-wrap;
+        background: rgb(0 0 0 / 85%);
+        border-radius: 6px;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="host-header">
+      <div>
+        <h1>React Host Harness — pro-design-admin (Vue child)</h1>
+        <div class="meta">
+          模拟 faw-workbench-cli 的 micro-app 宿主环境 · URL 驱动模式 (?mode=bare|react|react-state)
+        </div>
+      </div>
+    </div>
+
+    <div class="controls">
+      <span class="group-label">数据模式:</span>
+      <button data-mode="bare">bare (无 data)</button>
+      <button data-mode="react">react (完整 data)</button>
+      <button data-mode="react-state">react-state (预置宿主状态)</button>
+      <div class="sep"></div>
+      <span class="group-label">路径:</span>
+      <button data-path="/vue-app/analytics">/analytics</button>
+      <button data-path="/vue-app/dashboard">/dashboard</button>
+      <div class="sep"></div>
+      <button id="btn-verify">读取子应用状态</button>
+      <button id="btn-unmount">卸载子应用</button>
+      <div class="sep"></div>
+      <span class="group-label">发射事件:</span>
+      <button data-emit="THEME_COLOR" data-val="#ff4d4f">色→红</button>
+      <button data-emit="THEME_COLOR" data-val="#52c41a">色→绿</button>
+      <button data-emit="THEME_TYPE" data-val="dark">暗色</button>
+      <button data-emit="THEME_TYPE" data-val="light">亮色</button>
+      <button data-emit="LOCALE_LANG" data-val="en">EN</button>
+      <button data-emit="LOCALE_LANG" data-val="zh-cn">中文</button>
+      <button data-emit="COMP_SIZE" data-val="small">尺寸S</button>
+      <button data-emit="COMP_SIZE" data-val="large">尺寸L</button>
+    </div>
+
+    <div class="host-body">
+      <div class="host-sidebar">
+        <div class="menu-item active" data-path="/vue-app/analytics">Analytics (Vue)</div>
+        <div class="menu-item" data-path="/vue-app/dashboard">Dashboard (Vue)</div>
+        <div class="menu-item" style=" cursor: default;opacity: 0.4">── 宿主占位 ──</div>
+        <div class="menu-item" style=" cursor: default;opacity: 0.4">Home (React)</div>
+        <div class="menu-item" style=" cursor: default;opacity: 0.4">Setting (React)</div>
+      </div>
+      <div class="host-content" id="host-content"></div>
+    </div>
+
+    <div id="status-bar">
+      <span class="dot" id="status-dot"></span>
+      <span id="status-text">正在加载 micro-app 库...</span>
+    </div>
+    <div id="log"></div>
+
+    <script src="/micro-app.js"></script>
+    <script>
+      // micro-app UMD 暴露的 API 挂在 window.microApp.default 上
+      var ma = (window.microApp && window.microApp.default) || window.microApp
+      var logEl = document.getElementById('log')
+      var statusDot = document.getElementById('status-dot')
+      var statusText = document.getElementById('status-text')
+
+      function log(msg) {
+        var line = '[' + new Date().toLocaleTimeString() + '] ' + msg
+        logEl.textContent += line + '\n'
+        logEl.scrollTop = logEl.scrollHeight
+        console.log('[host]', msg)
+      }
+      function setStatus(state, text) {
+        statusDot.className = 'dot' + (state ? ' ' + state : '')
+        statusText.textContent = text
+      }
+
+      // 读取 URL 参数
+      var params = new URLSearchParams(window.location.search)
+      var mode = params.get('mode') || 'react'
+      var currentPath = params.get('path') || '/vue-app/analytics'
+
+      // 子应用调试开关：让子应用把 mount props 转储到 DOM
+      window.__MICRO_DEBUG__ = true
+
+      // 模拟 React 宿主的 mitt 事件器（含 $on/$off/$emit 别名）
+      function createFakeMicroEvent() {
+        var all = new Map()
+        function on(type, handler) {
+          if (!type || !handler) return
+          var arr = all.get(type) || []
+          arr.push(handler)
+          all.set(type, arr)
         }
-        const head = (len > 500
-          ? '✅ Vue 子应用已渲染（DOM ' + len + ' 字符）'
-          : '⚠️ mounted 已触发但内容为空（' + len + ' 字符）')
-          + '\n文本采样: ' + txt + '\n\n--- 子应用收到的 props ---\n' + dbgPretty
-        render(len > 500 ? 'success' : 'error', head)
-      }, 2500)
-    })
-
-    el.addEventListener('error', (e) => {
-      log('❌ error 事件: ' + (e.detail?.message || JSON.stringify(e.detail) || e.message))
-      render('error', '❌ 子应用加载失败')
-    })
-
-    window.addEventListener('error', (e) => {
-      const m = e.message || ''
-      if (m.includes('import statement') || m.includes('micro-app') || m.includes('preferences')) {
-        log('❌ 全局错误: ' + m)
-        render('error', '❌ 运行时错误: ' + m)
+        function off(type, handler) {
+          var arr = all.get(type)
+          if (!arr) return
+          if (!handler) {
+            all.delete(type)
+            return
+          }
+          var i = arr.indexOf(handler)
+          if (i > -1) arr.splice(i, 1)
+        }
+        function emit(type) {
+          var args = Array.prototype.slice.call(arguments, 1)
+          ;(all.get(type) || []).forEach(function (fn) {
+            try {
+              fn.apply(null, args)
+            } catch (e) {
+              log('事件处理异常 ' + type + ': ' + e.message)
+            }
+          })
+        }
+        return {
+          all: all,
+          on: on,
+          off: off,
+          emit: emit,
+          $on: on,
+          $off: off,
+          $emit: emit,
+          $delete: function (type) {
+            all.delete(type)
+          },
+        }
       }
-    })
+      var fakeMicroEvent = createFakeMicroEvent()
+      // 暴露到全局，供浏览器自动化直接 $emit 事件
+      window.fakeMicroEvent = fakeMicroEvent
 
-    setTimeout(() => {
-      if (statusEl.classList.contains('loading')) {
-        log('⚠️ 20s 超时，未收到 mounted 事件')
-        render('error', '⚠️ 加载超时（20s）')
+      // react-state 模式：预置宿主 localStorage（同源共享），验证子应用初始状态同步
+      if (mode === 'react-state') {
+        localStorage.setItem('theme_color', '#722ed1') // 紫色主题
+        localStorage.setItem('theme_type', 'dark') // 暗色
+        localStorage.setItem('size', 'small') // 小尺寸
+        localStorage.setItem('lang', 'en') // 英文
+        log('react-state: 预置 localStorage theme_color=#722ed1 theme_type=dark size=small lang=en')
+      } else {
+        // 其他模式清掉预置，避免干扰
+        ;['theme_color', 'theme_type', 'size', 'lang'].forEach(function (k) {
+          localStorage.removeItem(k)
+        })
       }
-    }, 20000)
-  </script>
-</body>
+
+      // 模拟 React 宿主下发的完整 data（与 MicroView/index.tsx 的 createMicroView 一致）
+      function buildReactData(path) {
+        return {
+          microEvent: fakeMicroEvent,
+          isMainEnv: true,
+          isWidget: false,
+          pathRoute: path,
+          extraProps: { systemId: 'test-system', appCode: 'vue-app', jwt: 'mock-jwt-token' },
+          siteInfo: { title: '一汽国际', leader: 'shen' },
+        }
+      }
+
+      var microAppEl = null
+
+      function renderMicroApp(path) {
+        var container = document.getElementById('host-content')
+        // 销毁旧的
+        if (microAppEl) {
+          container.removeChild(microAppEl)
+          microAppEl = null
+        }
+        currentPath = path
+        // 同步宿主 URL（native router 模式下子应用 location 即宿主 location）
+        window.history.replaceState(null, '', path)
+
+        microAppEl = document.createElement('micro-app')
+        microAppEl.setAttribute('name', 'vue-app')
+        // 子应用入口 URL 必须指向 dist/index.html（服务器把 `/` 映射到它），
+        // 绝不能指向 /vue-app/（那是宿主浏览器路由前缀，返回宿主页会导致递归挂载）。
+        microAppEl.setAttribute('url', '/')
+        microAppEl.setAttribute('baseroute', '/vue-app')
+        microAppEl.setAttribute('iframe', 'false')
+        microAppEl.setAttribute('disable-memory-router', 'true')
+
+        if (mode === 'react' || mode === 'react-state') {
+          // 关键：必须在元素 connected（被 start 升级）之后，data 才会被识别为
+          // micro-app 的 BaseData 属性；connected 之前赋值只是普通 expando，会被忽略。
+          // 同时调用 setData 双保险。
+          var payload = buildReactData(path)
+          microAppEl.addEventListener('mounted', function () {
+            log('子应用 mounted 事件触发')
+            setStatus('ok', '子应用已挂载 ✓ (mode=' + mode + ', path=' + path + ')')
+          })
+          microAppEl.addEventListener('error', function (e) {
+            log('子应用 error 事件: ' + (e.detail || e))
+            setStatus('err', '子应用加载失败')
+          })
+          container.appendChild(microAppEl)
+          // 元素已升级，现在赋 data 属性 + setData
+          microAppEl.data = payload
+          ma.setData('vue-app', payload)
+          log('已通过 property + setData 下发 React 协议 data')
+        } else {
+          // bare 模式：不下发任何 data，验证 location 兜底
+          microAppEl.addEventListener('mounted', function () {
+            log('子应用 mounted (bare 模式)')
+            setStatus('ok', '子应用已挂载 ✓ (bare, location 兜底)')
+          })
+          container.appendChild(microAppEl)
+          log('bare 模式：未下发 data，子应用应通过 location.pathname 兜底')
+        }
+
+        // 更新侧边栏高亮
+        document.querySelectorAll('.menu-item[data-path]').forEach(function (el) {
+          el.classList.toggle('active', el.dataset.path === path)
+        })
+        document.querySelectorAll('.controls button[data-path]').forEach(function (el) {
+          el.classList.toggle('active', el.dataset.path === path)
+        })
+        document.querySelectorAll('.controls button[data-mode]').forEach(function (el) {
+          el.classList.toggle('active', el.dataset.mode === mode)
+        })
+      }
+
+      // 读取子应用当前可观测状态（跨 shadow DOM）
+      function readChildState() {
+        var result = {
+          htmlDark: document.documentElement.classList.contains('dark'),
+          htmlLang: document.documentElement.getAttribute('lang'),
+          proPrimary: getComputedStyle(document.documentElement)
+            .getPropertyValue('--pro-primary')
+            .trim(),
+          live: null,
+          debugProps: null,
+        }
+        try {
+          var shadow = microAppEl && microAppEl.shadowRoot
+          var root = shadow || (microAppEl && microAppEl.querySelector('#app'))
+          if (root) {
+            var live =
+              root.querySelector && root.querySelector('#__micro_debug_live__')
+                ? root.querySelector('#__micro_debug_live__')
+                : document.getElementById('__micro_debug_live__')
+            if (live) {
+              result.live = {
+                themeMode: live.getAttribute('data-theme-mode'),
+                colorPrimary: live.getAttribute('data-color-primary'),
+                locale: live.getAttribute('data-locale'),
+                componentSize: live.getAttribute('data-component-size'),
+              }
+            }
+            var dbg =
+              (root.querySelector && root.querySelector('#__micro_debug_props__')) ||
+              document.getElementById('__micro_debug_props__')
+            if (dbg) result.debugProps = dbg.getAttribute('data-json')
+          }
+        } catch (e) {
+          result.error = e.message
+        }
+        return result
+      }
+      // 暴露给自动化
+      window.__readChildState__ = readChildState
+
+      function verify() {
+        var s = readChildState()
+        log('子应用状态: ' + JSON.stringify(s, null, 2))
+        return s
+      }
+
+      // ─── 控件绑定 ───
+      document.querySelectorAll('.controls button[data-mode]').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          var newMode = btn.dataset.mode
+          if (newMode === mode) return
+          mode = newMode
+          // react-state 需要预置 localStorage 后再渲染
+          if (mode === 'react-state') {
+            localStorage.setItem('theme_color', '#722ed1')
+            localStorage.setItem('theme_type', 'dark')
+            localStorage.setItem('size', 'small')
+            localStorage.setItem('lang', 'en')
+            log('切换 react-state：已预置宿主 localStorage')
+          } else {
+            ;['theme_color', 'theme_type', 'size', 'lang'].forEach(function (k) {
+              localStorage.removeItem(k)
+            })
+          }
+          renderMicroApp(currentPath)
+        })
+      })
+
+      document.querySelectorAll('.controls button[data-path]').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          renderMicroApp(btn.dataset.path)
+        })
+      })
+
+      document.querySelectorAll('.host-sidebar .menu-item[data-path]').forEach(function (el) {
+        el.addEventListener('click', function () {
+          renderMicroApp(el.dataset.path)
+        })
+      })
+
+      // 发射事件按钮
+      document.querySelectorAll('.controls button[data-emit]').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          var evt = btn.dataset.emit
+          var val = btn.dataset.val
+          fakeMicroEvent.$emit(evt, val)
+          log('已发射事件 ' + evt + ' = ' + val)
+          // 延迟读取，等待 Vue 响应式更新
+          setTimeout(function () {
+            var s = readChildState()
+            log('  → 子应用状态: live=' + JSON.stringify(s.live) + ' htmlDark=' + s.htmlDark)
+          }, 300)
+        })
+      })
+
+      document.getElementById('btn-verify').addEventListener('click', verify)
+      document.getElementById('btn-unmount').addEventListener('click', function () {
+        if (microAppEl) {
+          var container = document.getElementById('host-content')
+          container.removeChild(microAppEl)
+          microAppEl = null
+          log('子应用已卸载')
+          setStatus('', '子应用已卸载')
+        }
+      })
+
+      // ─── 启动 micro-app ───
+      if (!ma) {
+        setStatus('err', 'micro-app 库加载失败：window.microApp 未定义')
+        log('错误：window.microApp 未定义，请检查 /micro-app.js 是否正确指向 index.umd.js')
+      } else {
+        log('micro-app 库已加载，版本: ' + (ma.version || 'unknown'))
+        // 关键：必须先 start()，custom element 才会被 define，
+        // 之后创建的 <micro-app> 元素才会被升级为 MicroAppElement，
+        // data 属性赋值才能被识别。
+        ma.start({
+          'disable-memory-router': true,
+          'disable-patch-request': true,
+          'router-mode': 'native',
+        })
+        log('microApp.start() 已调用，custom element 已注册')
+        setStatus('', '宿主就绪，正在渲染子应用...')
+        renderMicroApp(currentPath)
+      }
+
+      // 捕获子应用全局错误
+      window.addEventListener('error', function (e) {
+        if (e.target && e.target.tagName === 'MICRO-APP') {
+          log('micro-app 元素错误: ' + (e.message || e.error))
+        }
+      })
+    </script>
+  </body>
 </html>

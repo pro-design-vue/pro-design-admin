@@ -11,8 +11,9 @@ import type { ComponentRecordType } from './typings'
 import type { Router, RouteRecordRaw, RouterHistory } from 'vue-router'
 import { createRouter, createWebHashHistory, createWebHistory } from 'vue-router'
 import { createPinia } from 'pinia'
-import { createApp } from 'vue'
+import { createApp, watch } from 'vue'
 import { setupI18n } from './locales'
+import { loadLocaleMessages } from './shared/locales'
 import { updatePreferences, preferences } from './shared/preferences'
 import { VITE_APP_NAME, VITE_LOGGER_LEVEL, VITE_ROUTER_HISTORY } from './shared/constants'
 import { setupLogger } from './shared/logger'
@@ -28,10 +29,209 @@ let router: Router | null = null
 let history: RouterHistory | null = null
 let store: Pinia | null = null
 
+/**
+ * React 宿主（faw-workbench-cli）通过 mitt 事件器下发的事件名。
+ * 取值必须与宿主 src/store/types.ts 中的常量字符串完全一致，
+ * 宿主在主题色 / 主题模式 / 语言 / 组件尺寸变化时 $emit 对应事件，
+ * 子应用在此 $on 订阅并同步到 Vue 侧 preferences。
+ */
+const MICRO_EVENTS = {
+  THEME_COLOR: 'THEME_COLOR',
+  THEME_TYPE: 'THEME_TYPE',
+  LOCALE_LANG: 'LOCALE_LANG',
+  COMP_SIZE: 'COMP_SIZE',
+  SITE_INFO: 'SITE_INFO',
+} as const
+
+/** 宿主与子应用同源时，宿主写入的明文 localStorage 键（用于初始状态同步） */
+const HOST_STORAGE_KEYS = {
+  themeColor: 'theme_color',
+  themeType: 'theme_type',
+  size: 'size',
+  lang: 'lang',
+} as const
+
+/** 事件桥接的清理函数集合，unmount 时统一 $off */
+let bridgeCleanups: Array<() => void> = []
+/** 宿主下发的站点信息缓存（title / leader 等），暂存备用 */
+let siteInfoCache: Record<string, any> | null = null
+/** 调试用：实时 preferences 输出的 watch 停止句柄 */
+let debugLiveStop: (() => void) | null = null
+
 const createHistory = () => {
   return VITE_ROUTER_HISTORY === 'hash'
     ? createWebHashHistory(window.__MICRO_APP_BASE_ROUTE__)
     : createWebHistory(window.__MICRO_APP_BASE_ROUTE__)
+}
+
+/**
+ * 把宿主语言标识归一化为 Vue 侧 SupportedLanguagesType
+ * 宿主取值：'zh-cn' | 'en'；Vue 取值：'zh-CN' | 'en-US'
+ */
+function normalizeLocale(lang: unknown): '' | 'en-US' | 'zh-CN' {
+  if (!lang) return ''
+  const lower = String(lang).toLowerCase()
+  if (lower.startsWith('zh')) return 'zh-CN'
+  if (lower.startsWith('en')) return 'en-US'
+  return ''
+}
+
+/**
+ * 合并 mount 入参与 window.microApp.getData()。
+ * micro-app 在子应用给 window.mount 赋值瞬间同步调用 mount(getData(name, true))，
+ * 若宿主 setData 尚未完成，入参可能为 null/空对象；getData() 在稍后调用通常已就绪。
+ * 对齐 React 子应用 bootstrap 中 initialMicro(window.microApp.getData()) 的做法。
+ */
+function resolveProps(rawProps: Record<string, any> | null | undefined): Record<string, any> {
+  let fromGetData: Record<string, any> = {}
+  try {
+    const data = window.microApp?.getData?.()
+    if (data && typeof data === 'object') fromGetData = data
+  } catch {
+    // getData 失败时忽略，退回 mount 入参
+  }
+  return { ...fromGetData, ...(rawProps ?? {}) }
+}
+
+/**
+ * 初始状态同步：在 Vue 挂载前，从宿主同源 localStorage 读取当前主题/尺寸/语言，
+ * 使子应用首屏即与宿主一致。
+ *
+ * 必须在 app.mount() 之前执行：ProConfigProvider 对 dark 的 watch 是 immediate 的，
+ * 挂载瞬间会按当前 isDark 执行 documentElement.classList.toggle('dark', isDark)；
+ * micro-app 默认沙箱下 document 与宿主共享，若子应用以默认 light 挂载会误删宿主的 .dark 类。
+ */
+function applyHostInitialState(): void {
+  try {
+    const theme: Record<string, any> = {}
+    const color = localStorage.getItem(HOST_STORAGE_KEYS.themeColor)
+    const type = localStorage.getItem(HOST_STORAGE_KEYS.themeType)
+    if (color) {
+      theme.colorPrimary = color
+      theme.builtinType = 'custom'
+    }
+    if (type === 'dark' || type === 'light') {
+      theme.mode = type
+    }
+    if (Object.keys(theme).length > 0) {
+      updatePreferences({ theme })
+    }
+
+    const size = localStorage.getItem(HOST_STORAGE_KEYS.size)
+    if (size === 'large' || size === 'middle' || size === 'small') {
+      updatePreferences({ app: { componentSize: size } })
+    }
+
+    // 语言仅写入 preferences，随后 setupI18n 会读取 preferences.app.locale 完成消息/antd/dayjs 加载
+    const locale = normalizeLocale(localStorage.getItem(HOST_STORAGE_KEYS.lang))
+    if (locale && locale !== preferences.app.locale) {
+      updatePreferences({ app: { locale } })
+    }
+  } catch {
+    // 同源存储不可用时忽略，退回子应用默认偏好
+  }
+}
+
+/**
+ * 建立事件桥接：订阅宿主 mitt 事件器，实时同步主题色/主题模式/语言/组件尺寸/站点信息。
+ * @param microEvent 宿主通过 data 下发的 mitt 实例（含 $on/$off/$emit）
+ */
+function setupEventBridge(microEvent: any): void {
+  if (!microEvent || typeof microEvent.$on !== 'function') return
+  // 幂等：重复挂载前先清理旧订阅
+  teardownEventBridge()
+
+  const onThemeColor = (color: unknown) => {
+    if (typeof color === 'string' && color) {
+      updatePreferences({ theme: { colorPrimary: color, builtinType: 'custom' } })
+    }
+  }
+  const onThemeType = (mode: unknown) => {
+    if (mode === 'dark' || mode === 'light') {
+      updatePreferences({ theme: { mode } })
+    }
+  }
+  const onLocale = (lang: unknown) => {
+    const locale = normalizeLocale(lang)
+    if (locale && locale !== preferences.app.locale) {
+      updatePreferences({ app: { locale } })
+      // 运行时切换：加载 i18n 消息并联动更新 antdLocale / dayjs（响应式，无需刷新）
+      loadLocaleMessages(locale)
+    }
+  }
+  const onSize = (size: unknown) => {
+    if (size === 'large' || size === 'middle' || size === 'small') {
+      updatePreferences({ app: { componentSize: size } })
+    }
+  }
+  const onSiteInfo = (info: unknown) => {
+    if (info && typeof info === 'object') {
+      siteInfoCache = info as Record<string, any>
+    }
+  }
+
+  const subscriptions: Array<[string, (payload: unknown) => void]> = [
+    [MICRO_EVENTS.THEME_COLOR, onThemeColor],
+    [MICRO_EVENTS.THEME_TYPE, onThemeType],
+    [MICRO_EVENTS.LOCALE_LANG, onLocale],
+    [MICRO_EVENTS.COMP_SIZE, onSize],
+    [MICRO_EVENTS.SITE_INFO, onSiteInfo],
+  ]
+
+  for (const [event, handler] of subscriptions) {
+    microEvent.$on(event, handler)
+    bridgeCleanups.push(() => {
+      try {
+        microEvent.$off?.(event, handler)
+      } catch {
+        // 忽略卸载时的解绑异常
+      }
+    })
+  }
+}
+
+/** 解除全部事件订阅 */
+function teardownEventBridge(): void {
+  bridgeCleanups.forEach((cleanup) => cleanup())
+  bridgeCleanups = []
+}
+
+/**
+ * 调试用：当宿主设置 window.__MICRO_DEBUG__ 时，把当前 preferences 关键字段
+ * 实时写入子应用 DOM（#__micro_debug_live__ 的 data-* 属性），供宿主页面轮询断言。
+ * 生产环境（未开启 __MICRO_DEBUG__）无任何副作用。
+ */
+function setupDebugLiveDump(): void {
+  if (typeof window === 'undefined' || !window.__MICRO_DEBUG__) return
+  try {
+    let el = document.getElementById('__micro_debug_live__')
+    if (!el) {
+      el = document.createElement('div')
+      el.id = '__micro_debug_live__'
+      ;(document.body ?? document.documentElement).appendChild(el)
+    }
+    const target = el
+    const write = () => {
+      target.setAttribute('data-theme-mode', String(preferences.theme.mode))
+      target.setAttribute('data-color-primary', String(preferences.theme.colorPrimary))
+      target.setAttribute('data-locale', String(preferences.app.locale))
+      target.setAttribute('data-component-size', String(preferences.app.componentSize ?? ''))
+    }
+    write()
+    debugLiveStop?.()
+    debugLiveStop = watch(
+      () => [
+        preferences.theme.mode,
+        preferences.theme.colorPrimary,
+        preferences.app.locale,
+        preferences.app.componentSize,
+      ],
+      write,
+      { flush: 'post' },
+    )
+  } catch {
+    // 调试输出失败不影响应用
+  }
 }
 
 /**
@@ -40,7 +240,7 @@ const createHistory = () => {
  */
 function debugDumpMicroProps(
   rawProps: Record<string, any> | null | undefined,
-  adapted: Record<string, any>
+  adapted: Record<string, any>,
 ): void {
   if (typeof window === 'undefined' || !window.__MICRO_DEBUG__) return
   try {
@@ -57,6 +257,13 @@ function debugDumpMicroProps(
         path: adapted.path,
         baseroute: adapted.baseroute,
         accessToken: adapted.accessToken ? '(present)' : '(empty)',
+      },
+      synced: {
+        themeMode: preferences.theme.mode,
+        colorPrimary: preferences.theme.colorPrimary,
+        locale: preferences.app.locale,
+        componentSize: preferences.app.componentSize ?? '(default)',
+        hasSiteInfo: !!siteInfoCache,
       },
       env: {
         microAppName: window.__MICRO_APP_NAME__,
@@ -103,17 +310,28 @@ function adaptReactProps(props: Record<string, any>): Record<string, any> {
   //    此时宿主 setData 可能还没执行完，props 会是空对象。
   const path = stripBase(props.pathRoute) || stripBase(window.location.pathname) || '/'
 
-  // token 从 URL 参数获取（React 宿主可能通过菜单 URL 注入）
+  // token 获取优先级：
+  // 1. 宿主 data 注入（widget 形态会下发 jwt 字段；extraProps 也可能携带）
+  // 2. URL 参数（宿主可能通过菜单 URL 注入）
+  // 说明：宿主主视图的 user_info 为 AES 加密 + 命名空间存储，无法在子应用侧直接解密，
+  // 同源部署下应由宿主通过 data/extraProps 显式下发，或后续接入约定的共享通道。
   const urlParams = new URLSearchParams(window.location.search)
-  const accessToken = urlParams.get('jwt') || urlParams.get('token') || ''
+  const accessToken =
+    props.jwt || props.extraProps?.jwt || urlParams.get('jwt') || urlParams.get('token') || ''
 
-  let userInfo = {}
-  const userInfoStr = urlParams.get('user_info') || urlParams.get('userInfo')
-  if (userInfoStr) {
-    try {
-      userInfo = JSON.parse(decodeURIComponent(userInfoStr))
-    } catch {
-      console.warn('[micro] user_info 解析失败')
+  let userInfo: Record<string, any> = {}
+  if (props.userInfo && typeof props.userInfo === 'object') {
+    userInfo = props.userInfo
+  } else if (props.extraProps?.userInfo && typeof props.extraProps.userInfo === 'object') {
+    userInfo = props.extraProps.userInfo
+  } else {
+    const userInfoStr = urlParams.get('user_info') || urlParams.get('userInfo')
+    if (userInfoStr) {
+      try {
+        userInfo = JSON.parse(decodeURIComponent(userInfoStr))
+      } catch {
+        console.warn('[micro] user_info 解析失败')
+      }
     }
   }
 
@@ -214,19 +432,14 @@ function initAuthstore(props: Record<string, any>) {
   authStore.setUserInfo(userInfo)
 }
 
-// function handleGlobalDataListener(data: Record<string, any>) {
-//   // const { theme } = data
-//   // if (!isEqual(theme, preferences.theme)) {
-//   //   updatePreferences({ theme })
-//   // }
-// }
-
 function handleDataListener(data: Record<string, any>) {
+  // React 协议下 data 不含 theme 字段，lodash merge 会跳过 undefined，不会误清主题；
+  // 此处仍显式判空，避免对 React 协议做无意义的 updatePreferences 调用。
   const { theme } = data
-  if (!isEqual(theme, preferences.theme)) {
+  if (theme && typeof theme === 'object' && !isEqual(theme, preferences.theme)) {
     updatePreferences({ theme })
   }
-  if (data.actived !== preferences.micro.actived) {
+  if (data.actived !== undefined && data.actived !== preferences.micro.actived) {
     updatePreferences({
       micro: {
         actived: data.actived,
@@ -236,8 +449,21 @@ function handleDataListener(data: Record<string, any>) {
 }
 
 async function bootstrap(rawProps: Record<string, any>) {
-  const props = adaptReactProps(rawProps)
-  debugDumpMicroProps(rawProps, props)
+  // 合并 getData 兜底，应对 mount(null) 竞态
+  const resolvedProps = resolveProps(rawProps)
+  const props = adaptReactProps(resolvedProps)
+  const isReactHost = props.__protocol === 'react'
+
+  // React 宿主：挂载前先同步宿主当前主题/尺寸/语言，保证首屏一致且不误改宿主 .dark 类
+  if (isReactHost) {
+    applyHostInitialState()
+  }
+  // 宿主通过 data 下发的站点信息（title / leader 等），初始即缓存
+  if (props.siteInfo && typeof props.siteInfo === 'object') {
+    siteInfoCache = props.siteInfo
+  }
+
+  debugDumpMicroProps(resolvedProps, props)
   console.log('🚀 ~ bootstrap ~ props:', props)
   const route = await createRoute(props)
   history = createHistory()
@@ -259,11 +485,18 @@ async function bootstrap(rawProps: Record<string, any>) {
     level: VITE_LOGGER_LEVEL,
     name: VITE_APP_NAME,
   })
-  // 国际化 i18n 配置
+  // 国际化 i18n 配置（读取已同步的 preferences.app.locale）
   await setupI18n(app)
   app?.mount('#app')
   window.microApp.addDataListener(handleDataListener)
   // window.microApp.addGlobalDataListener(handleGlobalDataListener)
+
+  // React 宿主：建立事件桥接，订阅后续主题/语言/尺寸变化
+  if (isReactHost) {
+    setupEventBridge(props.microEvent)
+  }
+  // 调试：开启 __MICRO_DEBUG__ 时输出实时 preferences 供宿主断言
+  setupDebugLiveDump()
 }
 
 async function mount(props) {
@@ -273,6 +506,11 @@ async function mount(props) {
 
 async function unmount() {
   console.log(`[${config.microName}] micro app unmounted`)
+  // 先解除事件订阅，避免宿主后续 $emit 命中已销毁的子应用
+  teardownEventBridge()
+  debugLiveStop?.()
+  debugLiveStop = null
+  siteInfoCache = null
   app?.unmount()
   history?.destroy()
   app = null

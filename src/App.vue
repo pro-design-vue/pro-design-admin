@@ -36,6 +36,7 @@ const themeToken = computed(() => ({
   <ProConfigProvider
     :dark="isDark"
     :compact="preferences.app.compact"
+    :component-size="preferences.app.componentSize"
     :locale="antdLocale"
     :token="themeToken"
     :content-offset-top="contentOffsetTop"
