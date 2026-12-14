@@ -35,6 +35,47 @@ const createHistory = () => {
 }
 
 /**
+ * 诊断输出：把 mount 收到的 props 写入 DOM，供宿主页面读取
+ * 仅当宿主显式设置 window.__MICRO_DEBUG__ = true 时生效，生产环境无副作用
+ */
+function debugDumpMicroProps(
+  rawProps: Record<string, any> | null | undefined,
+  adapted: Record<string, any>
+): void {
+  if (typeof window === 'undefined' || !window.__MICRO_DEBUG__) return
+  try {
+    const info = {
+      raw: {
+        isNull: rawProps === null || rawProps === undefined,
+        keys: rawProps ? Object.keys(rawProps) : [],
+        pathRoute: rawProps?.pathRoute,
+        hasRoute: !!rawProps?.route,
+        hasMicroEvent: !!rawProps?.microEvent,
+      },
+      adapted: {
+        protocol: adapted.__protocol,
+        path: adapted.path,
+        baseroute: adapted.baseroute,
+        accessToken: adapted.accessToken ? '(present)' : '(empty)',
+      },
+      env: {
+        microAppName: window.__MICRO_APP_NAME__,
+        microAppBaseRoute: window.__MICRO_APP_BASE_ROUTE__,
+        locationPathname: window.location.pathname,
+        locationSearch: window.location.search,
+      },
+    }
+    const pre = document.createElement('pre')
+    pre.id = '__micro_debug_props__'
+    pre.setAttribute('data-json', JSON.stringify(info))
+    pre.textContent = JSON.stringify(info, null, 2)
+    ;(document.body ?? document.documentElement).appendChild(pre)
+  } catch {
+    // 诊断失败不应影响应用启动
+  }
+}
+
+/**
  * 适配 React 宿主（faw-workbench-cli）下发的 props
  * React 协议: {microEvent, isMainEnv, isWidget, pathRoute, extraProps, siteInfo}
  * Vue 协议: {route, path, router, baseroute, accessToken, userInfo, theme, actived, contentOffsetTop}
@@ -46,12 +87,21 @@ function adaptReactProps(props: Record<string, any>): Record<string, any> {
   console.log('[micro] 检测到 React 宿主协议，进行字段适配')
 
   const baseroute = window.__MICRO_APP_BASE_ROUTE__ || ''
-  const pathRoute = props.pathRoute || ''
 
-  // pathRoute 可能是完整路径（含 baseroute），需要去掉前缀得到 Vue 内部路径
-  const path = pathRoute.startsWith(baseroute)
-    ? pathRoute.slice(baseroute.length) || '/'
-    : pathRoute || '/'
+  // 去掉 baseroute 前缀，换算成 Vue 内部路径
+  const stripBase = (p?: string): string => {
+    if (!p) return ''
+    const rest = baseroute && p.startsWith(baseroute) ? p.slice(baseroute.length) : p
+    return rest.startsWith('/') ? rest : `/${rest}`
+  }
+
+  // 路径来源优先级：
+  // 1. 宿主下发的 pathRoute（React 侧为 route.microRule，形如 `/vue-app/analytics`）
+  // 2. 沙箱 location.pathname —— 宿主以 router-mode:'native' 启动时，
+  //    子应用沙箱的 location 即宿主真实 URL，可在 data 尚未下发时兜底。
+  //    注意：micro-app 会在子应用给 window.mount 赋值的瞬间同步调用 mount，
+  //    此时宿主 setData 可能还没执行完，props 会是空对象。
+  const path = stripBase(props.pathRoute) || stripBase(window.location.pathname) || '/'
 
   // token 从 URL 参数获取（React 宿主可能通过菜单 URL 注入）
   const urlParams = new URLSearchParams(window.location.search)
@@ -187,6 +237,7 @@ function handleDataListener(data: Record<string, any>) {
 
 async function bootstrap(rawProps: Record<string, any>) {
   const props = adaptReactProps(rawProps)
+  debugDumpMicroProps(rawProps, props)
   console.log('🚀 ~ bootstrap ~ props:', props)
   const route = await createRoute(props)
   history = createHistory()

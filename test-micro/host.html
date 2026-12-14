@@ -1,0 +1,142 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Micro App Host Test</title>
+  <style>
+    body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, sans-serif; background: #f0f2f5; }
+    .header { background: #1677ff; color: #fff; padding: 14px 24px; }
+    .header h1 { margin: 0; font-size: 17px; font-weight: 600; }
+    .header p { margin: 6px 0 0; opacity: .85; font-size: 13px; }
+    .container { padding: 20px 24px; }
+    .status { background: #fff; padding: 12px 16px; border-radius: 6px; margin-bottom: 14px;
+              font-family: 'SF Mono', Monaco, monospace; font-size: 12.5px; line-height: 1.7; white-space: pre-wrap; }
+    .status.loading { border-left: 4px solid #faad14; }
+    .status.success { border-left: 4px solid #52c41a; }
+    .status.error   { border-left: 4px solid #ff4d4f; }
+    micro-app { display: block; background: #fff; border-radius: 6px; min-height: 640px;
+                box-shadow: 0 1px 4px rgba(0,0,0,.08); overflow: hidden; }
+  </style>
+</head>
+<body>
+  <div class="header">
+    <h1>Micro App Host Test <span id="mode-label"></span></h1>
+    <p>模拟 React 宿主 faw-workbench-cli：microApp.start() 无 iframe、无 disable-sandbox</p>
+  </div>
+
+  <div class="container">
+    <div id="status" class="status loading">⏳ 正在加载 Vue 子应用...</div>
+    <micro-app id="child" name="vue-app" url="/" baseroute="/vue-app" ignore="" clear-data></micro-app>
+  </div>
+
+  <script src="/micro-app.js"></script>
+  <script>
+    const statusEl = document.getElementById('status')
+    const logs = []
+
+    // mode=bare  → 不下发 data（验证 micro-app 用 null 调用 mount 时的健壮性）
+    // mode=react → 下发 React 宿主真实 data 形状（验证 micro.ts 协议适配）
+    const urlParams = new URLSearchParams(location.search)
+    const mode = urlParams.get('mode') || 'bare'
+    document.getElementById('mode-label').textContent = '— mode: ' + mode
+
+    function log(msg) {
+      logs.push('[' + new Date().toLocaleTimeString() + '] ' + msg)
+      console.log('[Host]', msg)
+      render('loading')
+    }
+    function render(type, head) {
+      statusEl.className = 'status ' + type
+      statusEl.textContent = (head || '⏳ 正在加载 Vue 子应用...') + '\n\n--- 事件日志 ---\n' + logs.join('\n')
+    }
+
+    // 开启子应用的 props 诊断转储（子应用会写入 #__micro_debug_props__）
+    window.__MICRO_DEBUG__ = true
+
+    const el = document.getElementById('child')
+
+    // UMD 构建的 API 挂在 default 上
+    const ma = window.microApp.default || window.microApp
+
+    // 1) 必须先 start：micro-app 是在 start() 内部才 customElements.define('micro-app')。
+    //    在此之前元素尚未升级，对它赋 data 只会变成普通 expando 属性，
+    //    原型上的 set data(value) → microApp.setData() 根本不会触发（data 永远进不了 data center）。
+    //    React 宿主天然满足这个顺序：startMicroApp() 在 useLayoutEffect 里先跑，之后才渲染 <micro-app data={...}>。
+    ma.start({
+      'disable-memory-router': true, // 关闭虚拟路由系统
+      'disable-patch-request': true, // 关闭对子应用请求的拦截
+      'router-mode': 'native',       // 开启路由隔离
+    })
+    log('microApp.start() 已调用（disable-memory-router + router-mode:native）')
+
+    // 2) 元素已升级，data property 的 setter 生效（等价 React 宿主的 jsxCustomEvent 行为）
+    //    子应用脚本是异步 fetch 的，此处赋值必然早于 mount 被调用。
+    if (mode === 'react') {
+      const fakeMicroEvent = {
+        _h: {},
+        $on(n, f) { (this._h[n] = this._h[n] || []).push(f) },
+        $emit(n, p) { (this._h[n] || []).forEach(f => f(p)) },
+        $off(n, f) { this._h[n] = (this._h[n] || []).filter(x => x !== f) },
+      }
+      const pathRoute = urlParams.get('path') || location.pathname
+      const payload = {
+        microEvent: fakeMicroEvent,
+        isMainEnv: false,
+        isWidget: true,
+        pathRoute,
+        extraProps: { systemId: 'test-sys', appCode: 'test-app' },
+        siteInfo: { title: '测试站点', leader: 'tester' },
+      }
+      el.data = payload
+      // 双保险：显式调用 setData
+      if (typeof ma.setData === 'function') ma.setData('vue-app', payload)
+      log('mode=react：已下发 data，pathRoute=' + pathRoute)
+    } else {
+      log('mode=bare：未下发 data（micro-app 会以 null/{} 调用 mount）')
+    }
+
+    el.addEventListener('mounted', () => {
+      log('✅ mounted 事件触发')
+      // 检查子应用是否真的渲染出内容
+      setTimeout(() => {
+        const inner = el.querySelector('micro-app-body') || el
+        const len = (inner.innerHTML || '').length
+        const txt = (inner.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 120)
+        const dbg = document.getElementById('__micro_debug_props__')
+        let dbgPretty = '(子应用未输出诊断信息)'
+        if (dbg) {
+          try {
+            dbgPretty = JSON.stringify(JSON.parse(dbg.getAttribute('data-json') || '{}'), null, 2)
+          } catch { dbgPretty = dbg.textContent || '(解析失败)' }
+        }
+        const head = (len > 500
+          ? '✅ Vue 子应用已渲染（DOM ' + len + ' 字符）'
+          : '⚠️ mounted 已触发但内容为空（' + len + ' 字符）')
+          + '\n文本采样: ' + txt + '\n\n--- 子应用收到的 props ---\n' + dbgPretty
+        render(len > 500 ? 'success' : 'error', head)
+      }, 2500)
+    })
+
+    el.addEventListener('error', (e) => {
+      log('❌ error 事件: ' + (e.detail?.message || JSON.stringify(e.detail) || e.message))
+      render('error', '❌ 子应用加载失败')
+    })
+
+    window.addEventListener('error', (e) => {
+      const m = e.message || ''
+      if (m.includes('import statement') || m.includes('micro-app') || m.includes('preferences')) {
+        log('❌ 全局错误: ' + m)
+        render('error', '❌ 运行时错误: ' + m)
+      }
+    })
+
+    setTimeout(() => {
+      if (statusEl.classList.contains('loading')) {
+        log('⚠️ 20s 超时，未收到 mounted 事件')
+        render('error', '⚠️ 加载超时（20s）')
+      }
+    }, 20000)
+  </script>
+</body>
+</html>

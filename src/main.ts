@@ -27,7 +27,10 @@ async function initApplication() {
 }
 
 let unmountMicro: any
-async function initialMicro(props: Record<string, any>) {
+async function initialMicro(rawProps: Record<string, any> | null | undefined) {
+  // micro-app 在子应用赋值 window.mount 时会立即触发 UMD hook，
+  // 此时若宿主尚未下发 data，props 为 null，需兜底避免解构崩溃
+  const props = rawProps ?? {}
   unmountGlobalLoading()
   // app偏好设置初始化
   // 微前端环境下，不使用本地缓存，使用主应用配置
@@ -53,8 +56,8 @@ async function initialMicro(props: Record<string, any>) {
   bootstrap(props)
 }
 
-function mount(props: Record<string, any>) {
-  console.log(`[${config.microName}] micro app mounted`)
+function mount(props: Record<string, any> | null | undefined) {
+  console.log(`[${config.microName}] micro app mounted`, props)
   initialMicro(props)
 }
 
