@@ -9,6 +9,16 @@ import type { RouteRecordRaw } from 'vue-router'
 
 const routes: RouteRecordRaw[] = [
   {
+    name: 'Dashboard',
+    path: '/dashboard',
+    component: () => import('@/views/dashboard/analytics/index.vue'),
+    meta: {
+      affixTab: true,
+      icon: 'lucide:area-chart',
+      title: 'page.dashboard.analytics',
+    },
+  },
+  {
     name: 'Analytics',
     path: '/analytics',
     component: () => import('@/views/dashboard/analytics/index.vue'),

@@ -28,6 +28,7 @@ declare global {
     __MICRO_APP_ENVIRONMENT__: boolean
     __MICRO_APP_PUBLIC_PATH__: string
     __MICRO_APP_BASE_ROUTE__: string
+    __MICRO_ROUTER_BASE__: string
     __MICRO_APP_NAME__: string
     __MICRO_APP_BASE_APPLICATION__: boolean
     /** 宿主开启后，子应用会把 mount 收到的 props 转储到 DOM，仅用于集成诊断 */

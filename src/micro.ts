@@ -59,9 +59,11 @@ let siteInfoCache: Record<string, any> | null = null
 let debugLiveStop: (() => void) | null = null
 
 const createHistory = () => {
-  return VITE_ROUTER_HISTORY === 'hash'
-    ? createWebHashHistory(window.__MICRO_APP_BASE_ROUTE__)
-    : createWebHistory(window.__MICRO_APP_BASE_ROUTE__)
+  // 真实 React 宿主把完整的菜单路径作为 baseroute（如 /vue-app/dashboard），
+  // 而 Vue Router 的 base 应该是应用级前缀（如 /vue-app），否则 route path 会
+  // 被拼接成 /vue-app/dashboard/dashboard。这里取去掉最后一级后的前缀作为 base。
+  const base = window.__MICRO_ROUTER_BASE__ || window.__MICRO_APP_BASE_ROUTE__ || '/'
+  return VITE_ROUTER_HISTORY === 'hash' ? createWebHashHistory(base) : createWebHistory(base)
 }
 
 /**
@@ -294,11 +296,19 @@ function adaptReactProps(props: Record<string, any>): Record<string, any> {
   console.log('[micro] 检测到 React 宿主协议，进行字段适配')
 
   const baseroute = window.__MICRO_APP_BASE_ROUTE__ || ''
+  // Vue Router 的 base 应该是应用级前缀（去掉完整 baseroute 的最后一级），
+  // 所以这里也要用应用级前缀来剥离 pathRoute / location.pathname。
+  const appBase = (() => {
+    if (!baseroute) return ''
+    const parts = baseroute.split('/').filter(Boolean)
+    parts.pop()
+    return parts.length ? `/${parts.join('/')}` : '/'
+  })()
 
-  // 去掉 baseroute 前缀，换算成 Vue 内部路径
+  // 去掉 appBase 前缀，换算成 Vue 内部路径
   const stripBase = (p?: string): string => {
     if (!p) return ''
-    const rest = baseroute && p.startsWith(baseroute) ? p.slice(baseroute.length) : p
+    const rest = appBase && p.startsWith(appBase) ? p.slice(appBase.length) : p
     return rest.startsWith('/') ? rest : `/${rest}`
   }
 
@@ -465,6 +475,12 @@ async function bootstrap(rawProps: Record<string, any>) {
 
   debugDumpMicroProps(resolvedProps, props)
   console.log('🚀 ~ bootstrap ~ props:', props)
+  // 计算 Vue Router 的应用级 base：去掉完整 baseroute 的最后一级路径
+  if (props.baseroute && typeof props.baseroute === 'string') {
+    const baseParts = props.baseroute.split('/').filter(Boolean)
+    baseParts.pop()
+    window.__MICRO_ROUTER_BASE__ = baseParts.length ? `/${baseParts.join('/')}` : '/'
+  }
   const route = await createRoute(props)
   history = createHistory()
   router = createRouter({
